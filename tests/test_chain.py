@@ -1,168 +1,199 @@
+"""Правила транзакций, Proof of Stake, проверка цепочки и файлы."""
 import copy
 import os
 import tempfile
 import unittest
 
-from blockchain import storage
-from blockchain.block import create_genesis_block, compute_block_hash, GENESIS_PREV_HASH
-from blockchain.merkle import merkle_root
-from blockchain.mining import mine_block, reward_record
+from blockchain import builder, service, storage, wallet
+from blockchain import transaction as t
+from blockchain.pos import select_validator, next_validator
+from blockchain.rules import check_transaction, filter_pending
+from blockchain.transaction import TxError
 from blockchain.verify import verify_chain
 
 
-def build_chain(block_count=4):
-    blocks = [create_genesis_block()]
-    for i in range(1, block_count):
-        pending = ["Alice -> Bob: " + str(i), "Bob -> Carol: " + str(i * 2), "Carol -> Alice: " + str(i * 3)]
-        blocks.append(mine_block(blocks, pending, "Miner" + str(i % 2 + 1)))
-    return blocks
+class ChainCase(unittest.TestCase):
+    """George, Alice и Bob; Alice уже отправила Bob 30."""
 
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.path = os.path.join(cls.folder.name, "chain.json")
+        cls.wallet = os.path.join(cls.folder.name, "wallet.json")
+        service.init_chain(cls.path, cls.wallet)
+        service.create_account(cls.path, cls.wallet, "Alice")
+        service.create_account(cls.path, cls.wallet, "Bob")
+        service.add_block(cls.path, cls.wallet)
+        _, state = service.open_valid(cls.path)
+        cls.george = state.address_by_name("George")
+        cls.alice = state.address_by_name("Alice")
+        cls.bob = state.address_by_name("Bob")
+        service.submit(cls.path, cls.wallet, "Alice",
+                       lambda s, a, k: builder.build_transfer(s, a, k, cls.bob, 30, "lunch"))
+        service.add_block(cls.path, cls.wallet)
 
-def remine(blocks, start):
-    """Атака: пересчитать корень, nonce и ссылки для блока start и всех следующих."""
-    from blockchain.block import hash_header
-    for i in range(start, len(blocks)):
-        block = blocks[i]
-        block["prev_hash"] = blocks[i - 1]["hash"]
-        block["merkle_root"] = merkle_root(block["records"])
-        nonce = 0
-        while not hash_header(block["index"], block["timestamp"], block["prev_hash"],
-                              block["merkle_root"], block["miner"], nonce).startswith("00"):
-            nonce += 1
-        block["nonce"] = nonce
-        block["hash"] = compute_block_hash(block)
+    @classmethod
+    def tearDownClass(cls):
+        cls.folder.cleanup()
 
-
-class TestMining(unittest.TestCase):
-    def test_genesis(self):
-        genesis = create_genesis_block()
-        self.assertEqual(genesis["index"], 0)
-        self.assertEqual(genesis["prev_hash"], GENESIS_PREV_HASH)
-        self.assertEqual(len(genesis["records"]), 1)
-        self.assertEqual(genesis["hash"], compute_block_hash(genesis))
-
-    def test_mined_block_properties(self):
-        blocks = [create_genesis_block()]
-        block = mine_block(blocks, ["Alice -> Bob: 30"], "Miner1")
-        self.assertTrue(block["hash"].startswith("00"))
-        self.assertEqual(block["hash"], compute_block_hash(block))
-        self.assertEqual(block["prev_hash"], blocks[0]["hash"])
-        self.assertEqual(block["records"][0], "reward -> Miner1: 50")
-        self.assertEqual(block["records"][1], "Alice -> Bob: 30")
-        self.assertEqual(block["merkle_root"], merkle_root(block["records"]))
-        self.assertEqual(block["index"], 1)
-
-    def test_mine_with_no_pending_has_only_reward(self):
-        blocks = [create_genesis_block()]
-        block = mine_block(blocks, [], "Miner2")
-        self.assertEqual(block["records"], [reward_record("Miner2")])
-        self.assertEqual(block["merkle_root"], merkle_root(block["records"]))
-
-    def test_nonce_starts_from_zero_and_is_minimal(self):
-        from blockchain.block import hash_header
-        blocks = [create_genesis_block()]
-        block = mine_block(blocks, [], "Miner1")
-        for nonce in range(block["nonce"]):
-            h = hash_header(block["index"], block["timestamp"], block["prev_hash"],
-                            block["merkle_root"], block["miner"], nonce)
-            self.assertFalse(h.startswith("00"))
-
-
-class TestVerify(unittest.TestCase):
     def setUp(self):
-        self.blocks = build_chain(4)
+        data, self.state = service.open_valid(self.path)
+        self.blocks = data["blocks"]
+        self.alice_key = wallet.private_key(self.wallet, self.alice)
+        self.bob_key = wallet.private_key(self.wallet, self.bob)
+        self.george_key = wallet.private_key(self.wallet, self.george)
 
-    def test_valid_chain(self):
-        self.assertEqual(verify_chain(self.blocks), (True, "Blockchain is valid"))
+    def rejected(self, tx, reason, state=None):
+        with self.assertRaises(TxError) as context:
+            check_transaction(tx, state or self.state)
+        self.assertIn(reason, str(context.exception))
 
-    def test_only_genesis_is_valid(self):
-        self.assertTrue(verify_chain([create_genesis_block()])[0])
+    def signed(self, kind, inputs, outputs, sender=None, key=None):
+        return t.sign_tx(t.make_tx(kind, inputs, outputs, "", sender or self.alice), key or self.alice_key)
 
-    def test_changed_record(self):
-        self.blocks[2]["records"][1] = "Alice -> Mallory: 1000"
-        self.assertEqual(verify_chain(self.blocks), (False, "Block 2: wrong Merkle root"))
+    def alice_input(self):
+        return self.state.outputs_of(self.alice, False)[0]
 
-    def test_changed_record_in_genesis(self):
-        self.blocks[0]["records"][0] = "fake genesis"
-        self.assertEqual(verify_chain(self.blocks), (False, "Block 0: wrong Merkle root"))
 
-    def test_changed_nonce(self):
-        self.blocks[1]["nonce"] += 1
-        self.assertEqual(verify_chain(self.blocks), (False, "Block 1: wrong block hash"))
+class TestRules(ChainCase):
+    def test_balances(self):
+        self.assertEqual(self.state.balance(self.alice), (70, 0))
+        self.assertEqual(self.state.balance(self.bob), (130, 0))
+        self.assertEqual(self.state.balance(self.george), (20, 50))
 
-    def test_changed_timestamp(self):
-        self.blocks[3]["timestamp"] += 5
-        self.assertEqual(verify_chain(self.blocks), (False, "Block 3: wrong block hash"))
+    def test_missing_input(self):
+        tx = self.signed("transfer", [("0" * 64, 0)], [t.output(self.bob, 1)])
+        self.rejected(tx, "does not exist")
 
-    def test_changed_prev_hash(self):
-        self.blocks[2]["prev_hash"] = "f" * 64
-        self.assertEqual(verify_chain(self.blocks), (False, "Block 2: wrong previous block hash"))
+    def test_output_used_twice(self):
+        key, out = self.alice_input()
+        tx = self.signed("transfer", [key, key], [t.output(self.bob, out["amount"] * 2)])
+        self.rejected(tx, "used twice")
 
-    def test_changed_block_number(self):
-        self.blocks[2]["index"] = 7
-        self.assertEqual(verify_chain(self.blocks), (False, "Block 2: wrong block number"))
+    def test_two_waiting_transactions(self):
+        key, out = self.alice_input()
+        first = self.signed("transfer", [key], [t.output(self.bob, out["amount"])])
+        second = self.signed("transfer", [key], [t.output(self.george, out["amount"])])
+        _, accepted, rejected = filter_pending(self.state, [first, second])
+        self.assertEqual(accepted, [first])
+        self.assertIn("already spent", rejected[0][1])
 
-    def test_stored_hash_replaced(self):
-        self.blocks[1]["hash"] = "00" + "a" * 62
-        self.assertEqual(verify_chain(self.blocks), (False, "Block 1: wrong block hash"))
+    def test_foreign_input(self):
+        key, out = self.alice_input()
+        tx = self.signed("transfer", [key], [t.output(self.bob, out["amount"])], self.bob, self.bob_key)
+        self.rejected(tx, "does not belong")
 
-    def test_recomputed_hash_without_mining_breaks_pow_or_link(self):
-        block = self.blocks[1]
-        block["records"][0] = "reward -> Miner1: 5000"
-        block["merkle_root"] = merkle_root(block["records"])
-        block["hash"] = compute_block_hash(block)
-        ok, message = verify_chain(self.blocks)
+    def test_wrong_signature(self):
+        key, out = self.alice_input()
+        tx = self.signed("transfer", [key], [t.output(self.bob, out["amount"])], key=self.bob_key)
+        self.rejected(tx, "wrong signature")
+
+    def test_changed_receiver(self):
+        tx = builder.build_transfer(self.state, self.alice, self.alice_key, self.bob, 5)
+        tx["outputs"][0]["address"] = self.george
+        tx["id"] = t.compute_id(tx)
+        self.rejected(tx, "wrong signature")
+
+    def test_bad_amounts(self):
+        key, _ = self.alice_input()
+        for amount, reason in ((0, "greater than zero"), (-5, "greater than zero"), (1.5, "whole")):
+            self.rejected(self.signed("transfer", [key], [t.output(self.bob, amount)]), reason)
+
+    def test_sum_mismatch(self):
+        key, out = self.alice_input()
+        tx = self.signed("transfer", [key], [t.output(self.bob, out["amount"] + 1)])
+        self.rejected(tx, "not equal")
+
+    def test_not_enough(self):
+        with self.assertRaises(TxError):
+            builder.build_transfer(self.state, self.alice, self.alice_key, self.bob, 500)
+
+    def test_locked_output(self):
+        key, out = self.state.outputs_of(self.george, True)[0]
+        for kind in ("transfer", "stake"):
+            tx = self.signed(kind, [key], [t.output(self.george, 50, kind == "stake")],
+                             self.george, self.george_key)
+            self.rejected(tx, "locked")
+
+    def test_last_stake_cannot_leave(self):
+        key = self.state.outputs_of(self.george, True)[0][0]
+        tx = builder.build_unstake(self.state, self.george, self.george_key, [key])
+        self.rejected(tx, "no locked coins")
+
+    def test_stake_and_unstake(self):
+        state = self.state.copy()
+        stake = builder.build_stake(state, self.bob, self.bob_key, 50)
+        check_transaction(stake, state)
+        state.apply(stake)
+        self.assertEqual(state.balance(self.bob), (80, 50))
+        with self.assertRaises(TxError):
+            builder.build_transfer(state, self.bob, self.bob_key, self.alice, 130)
+        unstake = builder.build_unstake(state, self.bob, self.bob_key, [state.outputs_of(self.bob, True)[0][0]])
+        check_transaction(unstake, state)
+        state.apply(unstake)
+        self.assertEqual(state.balance(self.bob), (130, 0))
+
+
+class TestProofOfStake(ChainCase):
+    def test_selection_is_repeatable_and_proportional(self):
+        stakes = {"a": 50, "b": 30, "c": 20}
+        wins = {"a": 0, "b": 0, "c": 0}
+        for number in range(2000):
+            chosen = select_validator(stakes, "f" * 64, number)
+            self.assertEqual(chosen, select_validator(dict(reversed(list(stakes.items()))), "f" * 64, number))
+            wins[chosen] += 1
+        for name, stake in stakes.items():
+            self.assertAlmostEqual(wins[name] / 2000, stake / 100, delta=0.05)
+
+    def test_blocks_signed_by_selected_validator(self):
+        self.assertEqual(self.blocks[1]["validator"], self.george)
+        self.assertTrue(t.verify_signature(self.blocks[1]["hash"], self.blocks[1]["signature"], self.george))
+
+    def test_wallet_without_key(self):
+        with self.assertRaises(TxError) as context:
+            service.add_block(self.path, os.path.join(self.folder.name, "empty.json"))
+        self.assertIn("turn of George", str(context.exception))
+        self.assertEqual(next_validator(self.blocks, self.state), self.george)
+
+    def test_rewards_have_different_ids(self):
+        self.assertNotEqual(self.blocks[1]["transactions"][0]["id"], self.blocks[2]["transactions"][0]["id"])
+
+
+class TestVerify(ChainCase):
+    def assertBroken(self, blocks, text):
+        ok, message, _ = verify_chain(blocks)
         self.assertFalse(ok)
-        self.assertTrue(message.startswith("Block 1: Proof of Work") or message.startswith("Block 2: wrong previous"))
+        self.assertIn(text, message)
 
-    def test_malformed_blocks(self):
-        broken = copy.deepcopy(self.blocks)
-        del broken[2]["nonce"]
-        self.assertEqual(verify_chain(broken), (False, "Block 2: malformed block"))
-        broken = copy.deepcopy(self.blocks)
-        broken[1]["records"] = []
-        self.assertEqual(verify_chain(broken), (False, "Block 1: malformed block"))
-        self.assertFalse(verify_chain([])[0])
+    def test_valid(self):
+        self.assertTrue(verify_chain(self.blocks)[0])
+        self.assertEqual(self.state.total_coins(), 50 + 100 * 2 + 10 * 2)
 
-    def test_full_remine_is_not_detected(self):
-        """Известное ограничение: если перемайнить изменённый блок И ВСЕ следующие, Verify этого не заметит.
-        В реальном Bitcoin это нереально из-за огромной сложности и 'самой длинной цепи' в сети."""
-        self.blocks[1]["records"][1] = "Alice -> Mallory: 1000"
-        remine(self.blocks, 1)
-        self.assertEqual(verify_chain(self.blocks), (True, "Blockchain is valid"))
+    def test_header_and_body_changes(self):
+        for field, value, reason in (("index", 7, "block number"), ("prev_hash", "f" * 64, "previous"),
+                                     ("merkle_root", "a" * 64, "Merkle"), ("timestamp", 1, "block hash"),
+                                     ("signature", "1", "signature of the validator")):
+            blocks = copy.deepcopy(self.blocks)
+            blocks[2][field] = value
+            self.assertBroken(blocks, reason)
+
+    def test_malformed(self):
+        blocks = copy.deepcopy(self.blocks)
+        del blocks[1]["transactions"][0]["outputs"]
+        self.assertBroken(blocks, "Block 1: malformed")
+
+    def test_four_attacks(self):
+        import attacks
+        for attack, reason in ((attacks.changed_amount, "wrong signature"), (attacks.double_spend, "already spent"),
+                               (attacks.forged_signature, "wrong signature"),
+                               (attacks.wrong_validator, "wrong validator")):
+            data = {"blocks": copy.deepcopy(self.blocks)}
+            number, position = attacks.find_transfer(data["blocks"])
+            attack(data, number, position, self.wallet)
+            self.assertBroken(data["blocks"], reason)
 
 
 class TestStorage(unittest.TestCase):
-    def test_roundtrip_and_init(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = os.path.join(folder, "chain.json")
-            self.assertTrue(storage.init_file_if_missing(path))
-            self.assertFalse(storage.init_file_if_missing(path))
-            data = storage.load(path)
-            self.assertEqual(len(data["blocks"]), 1)
-            data["pending"].append("Alice -> Bob: 1")
-            data["blocks"].append(mine_block(data["blocks"], data["pending"], "Miner1"))
-            data["pending"] = []
-            storage.save(path, data)
-            again = storage.load(path)
-            self.assertEqual(len(again["blocks"]), 2)
-            self.assertTrue(verify_chain(again["blocks"])[0])
-
-    def test_two_clients_share_file(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = os.path.join(folder, "chain.json")
-            storage.init_file_if_missing(path)
-            first = storage.load(path)
-            first["pending"] = ["Alice -> Bob: 30"]
-            first["blocks"].append(mine_block(first["blocks"], first["pending"], "Miner1"))
-            first["pending"] = []
-            storage.save(path, first)
-            second = storage.load(path)                      # "второе окно" перечитывает файл
-            self.assertEqual(len(second["blocks"]), 2)
-            second["blocks"].append(mine_block(second["blocks"], ["Bob -> Carol: 5"], "Miner2"))
-            storage.save(path, second)
-            self.assertTrue(verify_chain(storage.load(path)["blocks"])[0])
-
     def test_corrupted_file(self):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "chain.json")
@@ -170,8 +201,6 @@ class TestStorage(unittest.TestCase):
                 handle.write("{ not json")
             with self.assertRaises(storage.StorageError):
                 storage.load(path)
-            with self.assertRaises(storage.StorageError):
-                storage.load(os.path.join(folder, "missing.json"))
 
 
 if __name__ == "__main__":
