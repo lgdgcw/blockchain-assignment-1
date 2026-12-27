@@ -1,50 +1,42 @@
-"""Структура блока и вычисление его хеша.
+"""Структура блока, его хеш и genesis-блок.
 
-Блок хранится как словарь (удобно сохранять в JSON):
-    index, timestamp, prev_hash, merkle_root, miner, nonce  - заголовок
-    hash                                                    - хеш заголовка
-    records                                                 - тело блока (список записей)
+Заголовок: index, timestamp, prev_hash, merkle_root, validator; затем hash и signature.
+Подпись не входит в хеш. Тело блока - transactions.
 """
 import time
 
 from myhash import sha256_hex
+from . import transaction as t
 from .merkle import merkle_root
 
 GENESIS_PREV_HASH = "0" * 64
-GENESIS_MINER = "genesis"
-GENESIS_MESSAGE = "Genesis block: Blockchain Technologies 1, Assignment 1"
-DIFFICULTY_PREFIX = "00"
-REWARD_AMOUNT = 50
 
 
-def header_text(index, timestamp, prev_hash, root, miner, nonce):
-    """Каноническая строка заголовка: поля через '|'. Хеш блока = хеш этой строки."""
-    return "|".join([str(index), str(timestamp), prev_hash, root, miner, str(nonce)])
-
-
-def hash_header(index, timestamp, prev_hash, root, miner, nonce):
-    return sha256_hex(header_text(index, timestamp, prev_hash, root, miner, nonce))
+def transactions_root(transactions):
+    """Корень Меркла по транзакциям (дерево из Assignment 1)."""
+    return merkle_root([t.serialize(tx) for tx in transactions])
 
 
 def compute_block_hash(block):
-    """Пересчитывает хеш блока по его заголовку."""
-    return hash_header(
-        block["index"], block["timestamp"], block["prev_hash"],
-        block["merkle_root"], block["miner"], block["nonce"],
-    )
+    fields = ["index", "timestamp", "prev_hash", "merkle_root", "validator"]
+    return sha256_hex("|".join(str(block[name]) for name in fields))
 
 
-def create_genesis_block(message=GENESIS_MESSAGE):
-    """Первый блок: нет предыдущего блока, единственная запись - короткое сообщение."""
-    records = [message]
+def make_block(index, prev_hash, validator, transactions, timestamp=None):
     block = {
-        "index": 0,
-        "timestamp": int(time.time()),
-        "prev_hash": GENESIS_PREV_HASH,
-        "merkle_root": merkle_root(records),
-        "miner": GENESIS_MINER,
-        "nonce": 0,
-        "records": records,
+        "index": index,
+        "timestamp": int(time.time()) if timestamp is None else timestamp,
+        "prev_hash": prev_hash,
+        "merkle_root": transactions_root(transactions),
+        "validator": validator,
+        "signature": "",
+        "transactions": transactions,
     }
     block["hash"] = compute_block_hash(block)
     return block
+
+
+def create_genesis_block(address, name):
+    """Один genesis: стартовый валидатор получает 50 заблокированных монет. Подписи нет."""
+    tx = t.make_tx("genesis", [], [t.output(address, t.GENESIS_AMOUNT, locked=True)], name)
+    return make_block(0, GENESIS_PREV_HASH, "", [tx])
